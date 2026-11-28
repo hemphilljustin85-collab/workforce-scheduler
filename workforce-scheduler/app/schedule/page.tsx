@@ -38,7 +38,7 @@ import {
 } from "../../src/lib/shifts";
 import { holidayShiftFor, ruleToHoliday, type Holiday } from "../../src/lib/holidays";
 import { timeOffCode } from "../../src/lib/timeOff";
-import { CHECK_CATEGORIES, checkSchedule, type CheckIssue } from "../../src/lib/scheduleCheck";
+import { CHECK_CATEGORIES, checkSchedule, preferredDaysOffFor, type CheckIssue } from "../../src/lib/scheduleCheck";
 import { EMPLOYEE_ORDER_RULE, parseEmployeeOrder, sortByEmployeeOrder } from "../../src/lib/employeeOrder";
 import { closingPrefsFor } from "../../src/lib/closingPrefs";
 import { findFix, type FixContext, type FixResult } from "../../src/lib/scheduleFix";
@@ -50,6 +50,7 @@ import {
   type PrintCell,
 } from "../../src/components/PrintSheets";
 import { downloadScheduleExcel } from "../../src/lib/scheduleExcel";
+import { optimizeSchedule, type MonthlyTarget } from "../../src/lib/scheduleOptimize";
 import { downloadWorkdayExport, type WorkdayShiftRow } from "../../src/lib/workdayExport";
 import { isNativeApp, publicSiteUrl } from "../../src/lib/native";
 import { hoursClassName, type ScheduleSheetData } from "../../src/lib/scheduleSheet";
@@ -1467,6 +1468,105 @@ export default function SchedulePage() {
         const fixed = findFix(next, generatedWithPTO, fixContext());
         if (fixed) generatedWithPTO = fixed.grid as ScheduleGrid;
       }
+    }
+
+    // Optimizer pass: trade shifts between people and move days off within a
+    // week until the month is as fair as possible under every rule at once
+    // (Saturdays off, closes per person, monthly amounts, preferred days off,
+    // avoid-closing days, closing patterns), never breaking coverage,
+    // position minimums, availability or approved days off.
+    const ruleWeek = (weekIndex: number) => savedRules.filter((rule) => ruleAppliesToWeek(rule, weekStarts[weekIndex]));
+    const dayNamesIn = (value: string) =>
+      value.split(/[,|/]|\band\b/).map(normalizeDayName).filter((day): day is number => day !== null);
+    const draftCount = (offset: number, test: (code: string) => boolean) =>
+      employees.filter((employee) => test(generatedWithPTO[employee.id]?.[String(offset)] ?? "OFF")).length;
+    const positionMinimum = (role: "open" | "close", weekday: number) =>
+      requirementsFromRules(savedRules)
+        .map((item) => item.requirement)
+        .filter((requirement) => requirement.kind === "minimum" && requirement.role === role && appliesOn(requirement, weekday))
+        .reduce((sum, requirement) => sum + (requirement.kind === "minimum" ? requirement.min : 0), 0);
+    const dayAt = new Map(days.map((day) => [day.offset, day]));
+    const managerIds = new Set(managers.map((employee) => employee.id));
+    const monthlyTargets: MonthlyTarget[] = savedRules.flatMap((rule) => {
+      if (rule.rule_type !== "monthly_open_target" && rule.rule_type !== "monthly_close_target") return [];
+      const [dayValue, countValue] = rule.rule_value.split("|");
+      const weekday = normalizeDayName(dayValue || "");
+      const count = Number(countValue);
+      if (weekday === null || !Number.isFinite(count)) return [];
+      return [{ employeeId: rule.employee_id, role: rule.rule_type === "monthly_open_target" ? "open" : "close", weekday, count: Math.max(0, Math.floor(count)) }];
+    });
+    const optimized = optimizeSchedule({
+      employees: employees.map((employee) => ({ id: employee.id, isManager: managerIds.has(employee.id) })),
+      days,
+      grid: generatedWithPTO,
+      editable: (employeeId, offset) => {
+        const day = dayAt.get(offset);
+        if (!day || !generateWeek(day.weekIndex)) return false;
+        const code = generatedWithPTO[employeeId]?.[String(offset)] ?? "OFF";
+        if (code === "PTO" || code.startsWith("HOLIDAY") || isApprovedPTO(employeeId, offset) || weekHolidays.get(offset)) return false;
+        // Required shifts ("always works X on Mondays") stay put.
+        return !ruleWeek(day.weekIndex).some(
+          (rule) => rule.employee_id === employeeId && rule.rule_type === "required_shift" && normalizeDayName(rule.rule_value.split("|")[0] || "") === day.weekday,
+        );
+      },
+      canWork: (employeeId, offset) => {
+        const day = dayAt.get(offset);
+        if (!day || isApprovedPTO(employeeId, offset)) return false;
+        const own = ruleWeek(day.weekIndex).filter((rule) => rule.employee_id === employeeId);
+        if (own.some((rule) => rule.rule_type === "unavailable" && dayNamesIn(rule.rule_value).includes(day.weekday))) return false;
+        const only = own.filter((rule) => rule.rule_type === "availability").flatMap((rule) => dayNamesIn(rule.rule_value));
+        return only.length === 0 || only.includes(day.weekday);
+      },
+      allowedOn: (offset, code) => {
+        const day = dayAt.get(offset);
+        if (!day) return false;
+        const active = ruleWeek(day.weekIndex);
+        const allowed = active.filter((rule) => rule.rule_type === "allowed_days_for_shift").map((rule) => parseShiftDayRule(rule.rule_value, shiftOptions)).filter((rule): rule is ShiftDayRule => rule !== null && rule.shift === code);
+        if (allowed.length > 0 && !allowed.some((rule) => rule.days.includes(day.weekday))) return false;
+        return !active
+          .filter((rule) => rule.rule_type === "blocked_days_for_shift")
+          .map((rule) => parseShiftDayRule(rule.rule_value, shiftOptions))
+          .some((rule) => rule !== null && rule.shift === code && rule.days.includes(day.weekday));
+      },
+      isOpener,
+      isCloser,
+      isWorking: isWorkingCode,
+      hoursFor: (code, offset) => shiftFor(code, offset).hours,
+      isHoliday: (offset) => Boolean(weekHolidays.get(offset)),
+      openersNeeded: (offset) => Math.min(draftCount(offset, isOpener), Math.max(rules.openersPerDay, positionMinimum("open", dayAt.get(offset)?.weekday ?? 0))),
+      closersNeeded: (offset) => Math.min(draftCount(offset, isCloser), Math.max(rules.closersPerDay, positionMinimum("close", dayAt.get(offset)?.weekday ?? 0))),
+      positionShortfall: (offset, openerIds, closerIds) => {
+        const weekday = dayAt.get(offset)?.weekday ?? 0;
+        const positionsOf = (list: string[]) => list.map((id) => employees.find((employee) => employee.id === id)?.position ?? null);
+        return requirementsFromRules(savedRules)
+          .map((item) => item.requirement)
+          .filter((requirement) => appliesOn(requirement, weekday))
+          .filter((requirement) => !meets(requirement, positionsOf(requirement.role === "open" ? openerIds : closerIds))).length;
+      },
+      targetHours: rules.targetHours,
+      saturdayOffGoal: rules.saturdayOffGoal,
+      managerSaturdayGoal: rules.managerSaturdayGoal,
+      preferredOff: (employeeId, weekIndex) => preferredDaysOffFor(savedRules, employeeId, weekStarts[weekIndex]),
+      avoidClosing: (employeeId, weekIndex) => closingPrefsFor(savedRules, employeeId, weekStarts[weekIndex]).avoidDays,
+      closingPattern: (employeeId) => {
+        const pattern = closingPrefsFor(savedRules, employeeId, weekStarts[0]).pattern;
+        return pattern === "together" ? "Together" : pattern === "apart" ? "Apart" : null;
+      },
+      preferredRole: (employeeId) => {
+        const preferred = savedRules.find((rule) => rule.employee_id === employeeId && rule.rule_type === "preferred_shift")?.rule_value.trim();
+        if (!preferred) return null;
+        return isOpener(preferred) ? "open" : isCloser(preferred) ? "close" : null;
+      },
+      monthlyTargets,
+      timeBudgetMs: 1500,
+    });
+    if (typeof window !== "undefined" && (window as unknown as { __debugOptimize?: boolean }).__debugOptimize) {
+      console.log("DBG optimize", JSON.stringify({ before: optimized.before, after: optimized.after, changes: optimized.changes, parts: optimized.breakdown }));
+    }
+    // Keep the optimized version only if the schedule check agrees it isn't worse.
+    const problemCount = (gridToCount: ScheduleGrid) => runCheck(gridToCount).filter((issue) => issue.severity === "problem").length;
+    if (optimized.after < optimized.before && problemCount(optimized.grid as ScheduleGrid) <= problemCount(generatedWithPTO)) {
+      generatedWithPTO = optimized.grid as ScheduleGrid;
     }
 
     const historyNote =

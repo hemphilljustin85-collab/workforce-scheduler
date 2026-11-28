@@ -47,7 +47,15 @@ workflows:
           echo "Build number: $NEXT"
           cd ios/App && agvtool new-version -all "$NEXT"
       - name: Build the .ipa
-        script: xcode-project build-ipa --project "$XCODE_PROJECT" --scheme "$XCODE_SCHEME"
+        script: |
+          # On failure, print Xcode's actual errors here so they show on the build page.
+          xcode-project build-ipa --project "$XCODE_PROJECT" --scheme "$XCODE_SCHEME" || {
+            echo "---- Xcode errors ----"
+            grep -nE "error:|fatal error|Signing for|requires a provisioning|No profiles|Command .* failed" /tmp/xcodebuild_logs/*.log | head -60
+            echo "---- Last lines of the Xcode log ----"
+            tail -60 /tmp/xcodebuild_logs/*.log
+            exit 1
+          }
     artifacts:
       - build/ios/ipa/*.ipa
       - /tmp/xcodebuild_logs/*.log

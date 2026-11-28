@@ -483,17 +483,27 @@ export function checkSchedule(input: CheckInput): CheckIssue[] {
           if (!rule) continue;
           const target = Number(rule.rule_value.split("|")[1]);
           if (!Number.isFinite(target)) continue;
-          const count = monthDays.filter(
-            (day) => day.weekday === weekday && (kind === "open" ? input.isOpener : input.isCloser)(codeAt(employee.id, day.offset)),
-          ).length;
-          if (count !== target) {
+          // Someone's own "prefers not to close on" that day wins over a store-wide amount.
+          if (kind === "close" && !rule.employee_id && weekStarts.some((start) => closingPrefsFor(savedRules, employee.id, start).avoidDays.has(weekday))) continue;
+          const countFor = (personId: string) =>
+            monthDays.filter(
+              (day) => day.weekday === weekday && (kind === "open" ? input.isOpener : input.isCloser)(codeAt(personId, day.offset)),
+            ).length;
+          const count = countFor(employee.id);
+          // When there are more of these shifts than people × amount (e.g. 8
+          // Saturday closes for 6 people), some people have to do one more:
+          // only flag counts outside what's possible to share evenly.
+          const share = employees.reduce((sum, person) => sum + countFor(person.id), 0) / Math.max(employees.length, 1);
+          const low = target === 0 ? 0 : Math.min(target, Math.floor(share));
+          const high = target === 0 ? 0 : Math.max(target, Math.ceil(share));
+          if (count < low || count > high) {
             add({
               severity: "heads-up",
               category: "Monthly amounts",
               key: `Monthly amounts:${kind}:${weekday}:${employee.id}`,
               scopeDays: monthDays.filter((day) => day.weekday === weekday).map((day) => day.offset),
               employeeId: employee.id,
-              message: `${employee.employee_name} ${kind === "open" ? "opens" : "closes"} ${count} ${WEEKDAY_NAMES[weekday]}${count === 1 ? "" : "s"} in ${monthName}; preferred amount is ${target}.`,
+              message: `${employee.employee_name} ${kind === "open" ? "opens" : "closes"} ${count} ${WEEKDAY_NAMES[weekday]}${count === 1 ? "" : "s"} in ${monthName}; preferred amount is ${target}${high > target ? ` (up to ${high} when there are more than enough to share)` : ""}.`,
             });
           }
         }

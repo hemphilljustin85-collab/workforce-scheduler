@@ -74,8 +74,12 @@ async function supabaseRequest<T>(
   });
 
   if (!response.ok) {
+    // Keep database details in the server log, not in the reply.
+    console.error(`Database request failed (${response.status}): ${await response.text()}`);
     throw new Error(
-      `Database request failed (${response.status}): ${await response.text()}`,
+      response.status === 401 || response.status === 403
+        ? "You don't have permission to make that change."
+        : "That change couldn't be saved. Check the details and try again.",
     );
   }
 
@@ -90,6 +94,9 @@ function mondayFor(dateValue: string) {
   date.setDate(date.getDate() + difference);
   return date.toISOString().slice(0, 10);
 }
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const SHIFT_CODE = /^[A-Z0-9_-]{1,24}$/;
 
 function today() {
   return new Date().toISOString().slice(0, 10);
@@ -447,7 +454,7 @@ async function executeAction(
       const startDate = String(payload.start_date || "");
       const endDate = String(payload.end_date || "");
 
-      if (!startDate || !endDate || endDate < startDate) {
+      if (!ISO_DATE.test(startDate) || !ISO_DATE.test(endDate) || endDate < startDate) {
         throw new Error("Valid PTO start and end dates are required.");
       }
 
@@ -511,9 +518,12 @@ async function executeAction(
       );
       const shiftDate = String(payload.shift_date || "");
       const shiftCode = String(payload.shift_code || "");
+      const normalizedShift = shiftCode.trim().toUpperCase();
+      if (!ISO_DATE.test(shiftDate) || !SHIFT_CODE.test(normalizedShift)) {
+        throw new Error("A valid date and shift code are required.");
+      }
       const weekStart = mondayFor(shiftDate);
 
-      const normalizedShift = shiftCode.trim().toUpperCase();
       const builtIn = ASSIGNABLE_BUILT_IN_SHIFTS.find((shift) => shift.code === normalizedShift);
       const customShifts = builtIn
         ? []

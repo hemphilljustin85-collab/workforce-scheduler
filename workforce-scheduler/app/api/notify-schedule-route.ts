@@ -1,3 +1,8 @@
+// NOT LIVE: this file is not a route yet (a route must be app/api/<name>/route.ts).
+// Security rules for when it is wired up:
+// - It reads data with the caller's own sign-in, so the database only returns
+//   the caller's store. Never switch it to the service-role key.
+// - Only owners and managers may send notifications.
 import { NextRequest, NextResponse } from "next/server";
 
 type Employee = {
@@ -24,7 +29,7 @@ async function verifyManager(request: NextRequest) {
   const authorization = request.headers.get("authorization");
 
   if (!authorization?.startsWith("Bearer ")) {
-    return false;
+    return null;
   }
 
   const supabaseUrl = requiredEnvironment("NEXT_PUBLIC_SUPABASE_URL");
@@ -38,17 +43,35 @@ async function verifyManager(request: NextRequest) {
     cache: "no-store",
   });
 
-  return response.ok;
+  if (!response.ok) return null;
+  const user = (await response.json()) as { id?: string };
+  if (!user.id) return null;
+
+  // Only owners and managers of a store may notify its team.
+  const profiles = await supabaseRest<Array<{ role: string | null }>>(
+    authorization,
+    `profiles?select=role&id=eq.${encodeURIComponent(user.id)}&limit=1`,
+  );
+  const role = profiles[0]?.role;
+  if (role !== "owner" && role !== "manager") return null;
+
+  return authorization;
 }
 
-async function supabaseRest<T>(path: string): Promise<T> {
+function escapeHtml(value: string) {
+  return value.replace(/[&<>"']/g, (character) => `&#${character.charCodeAt(0)};`);
+}
+
+// Reads with the caller's own sign-in so row-level security limits every
+// result to the caller's store.
+async function supabaseRest<T>(authorization: string, path: string): Promise<T> {
   const supabaseUrl = requiredEnvironment("NEXT_PUBLIC_SUPABASE_URL");
-  const serviceKey = requiredEnvironment("SUPABASE_SERVICE_ROLE_KEY");
+  const anonKey = requiredEnvironment("NEXT_PUBLIC_SUPABASE_ANON_KEY");
 
   const response = await fetch(`${supabaseUrl}/rest/v1/${path}`, {
     headers: {
-      apikey: serviceKey,
-      Authorization: `Bearer ${serviceKey}`,
+      apikey: anonKey,
+      Authorization: authorization,
     },
     cache: "no-store",
   });
@@ -117,7 +140,8 @@ async function sendSms(to: string, body: string) {
 
 export async function POST(request: NextRequest) {
   try {
-    if (!(await verifyManager(request))) {
+    const authorization = await verifyManager(request);
+    if (!authorization) {
       return NextResponse.json(
         { success: false, message: "Manager authentication required." },
         { status: 401 },
@@ -127,7 +151,7 @@ export async function POST(request: NextRequest) {
     const body = (await request.json()) as { weekStart?: string };
     const weekStart = body.weekStart;
 
-    if (!weekStart || !/^\\d{4}-\\d{2}-\\d{2}$/.test(weekStart)) {
+    if (!weekStart || !/^\d{4}-\d{2}-\d{2}$/.test(weekStart)) {
       return NextResponse.json(
         { success: false, message: "A valid weekStart date is required." },
         { status: 400 },
@@ -136,6 +160,7 @@ export async function POST(request: NextRequest) {
 
     const encodedWeek = encodeURIComponent(weekStart);
     const schedules = await supabaseRest<Array<{ id: string }>>(
+      authorization,
       `schedules?select=id&week_start=eq.${encodedWeek}&status=eq.Published&limit=1`,
     );
 
@@ -150,6 +175,7 @@ export async function POST(request: NextRequest) {
     }
 
     const employees = await supabaseRest<Employee[]>(
+      authorization,
       "employees?select=id,employee_name,email,phone,notify_email,notify_sms,status&or=(status.eq.Active,status.is.null)&order=employee_name.asc",
     );
 
@@ -177,7 +203,7 @@ export async function POST(request: NextRequest) {
             `
               <div style="font-family:Arial,sans-serif;line-height:1.5">
                 <h2>Your work schedule is ready</h2>
-                <p>Hello ${employee.employee_name},</p>
+                <p>Hello ${escapeHtml(employee.employee_name)},</p>
                 <p>The schedule for the week of <strong>${weekStart}</strong> has been published.</p>
                 <p>
                   <a href="${teamLink}" style="display:inline-block;padding:12px 18px;background:#2563eb;color:white;text-decoration:none;border-radius:6px">

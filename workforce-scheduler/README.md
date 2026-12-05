@@ -33,8 +33,8 @@ npm run dev
 
 Open http://localhost:3000.
 
-See [DEPLOYMENT.md](DEPLOYMENT.md) for deploying to Vercel, and review
-`SUPABASE_SECURITY_BEFORE_LAUNCH.sql` before inviting real users.
+See [DEPLOYMENT.md](DEPLOYMENT.md) for deploying to Vercel, and read
+[SECURITY.md](SECURITY.md) before changing the database or adding server routes.
 
 ## Tech
 

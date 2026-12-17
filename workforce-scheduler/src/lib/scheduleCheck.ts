@@ -373,6 +373,30 @@ export function checkSchedule(input: CheckInput): CheckIssue[] {
     }
   });
 
+  // Closing shifts shared fairly within each week: flag anyone with more than a
+  // fair share for the days they work (e.g. 4 closes while others have 0–1).
+  weekStarts.forEach((_, weekIndex) => {
+    if (notStarted.has(weekIndex)) return;
+    const weekDays = days.filter((day) => day.weekIndex === weekIndex);
+    const worked = employees.map((employee) => weekDays.filter((day) => input.isWorking(codeAt(employee.id, day.offset))).length);
+    const closed = employees.map((employee) => weekDays.filter((day) => input.isCloser(codeAt(employee.id, day.offset))).length);
+    const totalWorked = worked.reduce((sum, value) => sum + value, 0);
+    const totalCloses = closed.reduce((sum, value) => sum + value, 0);
+    if (employees.length < 3 || totalWorked === 0) return;
+    employees.forEach((employee, index) => {
+      const fair = Math.ceil((totalCloses * worked[index]) / totalWorked - 1e-9);
+      if (closed[index] <= fair) return;
+      add({
+        severity: "heads-up",
+        category: "Fairness",
+        key: `Fairness:weekly-closes:${employee.id}:w${weekIndex}`,
+        scopeDays: weekDays.map((day) => day.offset),
+        employeeId: employee.id,
+        message: `${employee.employee_name} closes ${closed[index]} times ${weekLabel(weekIndex)}; a fair share is ${fair}.`,
+      });
+    });
+  });
+
   // Short rest: less than MIN_REST_HOURS between one day's shift and the next day's.
   for (const day of days) {
     const nextDay = days.find((item) => item.date === addDays(day.date, 1));
@@ -427,11 +451,13 @@ export function checkSchedule(input: CheckInput): CheckIssue[] {
       const typicalWorked = typical([...workedDays.values()]);
 
       // People with a monthly preferred amount for a day are expected to differ on that day.
+      // Totals (no weekday): only a person's own amount makes them differ; a
+      // store-wide amount applies to everyone, so totals should still match.
       const hasTarget = (employeeId: string, ruleType: string, weekday?: number) =>
         savedRules.some(
           (rule) =>
             rule.rule_type === ruleType &&
-            (rule.employee_id === employeeId || !rule.employee_id) &&
+            (rule.employee_id === employeeId || (!rule.employee_id && weekday !== undefined)) &&
             (weekday === undefined || weekdayIndex(rule.rule_value.split("|")[0] || "") === weekday),
         );
 

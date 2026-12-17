@@ -47,8 +47,10 @@ export type OptimizeInput = {
   monthlyTargets: MonthlyTarget[];
   /** Opens/closes already worked earlier (e.g. last month), to even out over time. */
   history?: Record<string, { opens: number; closes: number }>;
-  /** Milliseconds to spend at most. */
+  /** Milliseconds to spend (longer only if fewer than minIterations trades were tried). */
   timeBudgetMs?: number;
+  minIterations?: number;
+  extraBudgetMs?: number;
   seed?: number;
 };
 
@@ -68,6 +70,9 @@ const W = {
   avoidClosing: 200,
   monthlyTarget: 70,
   monthlyAvoid: 250,
+  // Closes within one week: more than a fair share (e.g. 4 closes while others have 0–1).
+  weeklyCloseOver: 160,
+  weeklyCloseUnder: 50,
   closeSpread: 14,
   openSpread: 8,
   weekdayCloseSpread: 10,
@@ -223,6 +228,25 @@ export function scoreSchedule(input: OptimizeInput, grid: Grid): { total: number
     }
   }
 
+  // --- per week: closes shared fairly among the people working that week.
+  // Without this, only the month's totals were compared, so one person could
+  // close 4 times in a week and 0 the next and still look "even".
+  for (const week of weeks) {
+    const weekDays = L.weekDays.get(week)!;
+    if (!weekDays.some((day) => editableDays.has(day.offset))) continue;
+    const worked = ids.map((id) => weekDays.filter((day) => input.isWorking(code(id, day.offset))).length);
+    const closed = ids.map((id) => weekDays.filter((day) => input.isCloser(code(id, day.offset))).length);
+    const totalWorked = worked.reduce((sum, value) => sum + value, 0);
+    const totalCloses = closed.reduce((sum, value) => sum + value, 0);
+    if (totalWorked === 0 || totalCloses === 0) continue;
+    ids.forEach((_, index) => {
+      const share = (totalCloses * worked[index]) / totalWorked;
+      const over = Math.max(0, closed[index] - Math.ceil(share - 1e-9));
+      const under = Math.max(0, Math.floor(share + 1e-9) - closed[index]);
+      addCost("weeklyClose", W.weeklyCloseOver * over * over + W.weeklyCloseUnder * under * under);
+    });
+  }
+
   // --- month: Saturdays off, manager Saturdays, fairness, monthly amounts
   const monthDays = days.filter((day) => day.inMonth);
   const saturdays = monthDays.filter((day) => day.weekday === 5 && !isHoliday(day.offset));
@@ -299,10 +323,16 @@ export function optimizeSchedule(input: OptimizeInput): OptimizeResult {
   let bestGrid: Grid = Object.fromEntries(ids.map((id) => [id, { ...grid[id] }]));
   let changes = 0;
   const deadline = Date.now() + (input.timeBudgetMs ?? 1200);
+  // Slower devices (phones) get through far fewer trades in the same time, so
+  // keep going until a minimum number have been tried (within a hard limit).
+  const minIterations = input.minIterations ?? 20000;
+  const hardDeadline = deadline + (input.extraBudgetMs ?? 4000);
   let temperature = 40;
   let iterations = 0;
 
-  while (Date.now() < deadline && iterations < 200000) {
+  while (iterations < 200000) {
+    const now = Date.now();
+    if (now >= deadline && (iterations >= minIterations || now >= hardDeadline)) break;
     iterations += 1;
     if (iterations % 500 === 0) temperature *= 0.9;
     const kind = random();
